@@ -1,0 +1,344 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="Five Crowns">
+<meta name="theme-color" content="#173b2f">
+<title>Five Crowns Scorekeeper</title>
+<style>
+  :root { --felt:#173b2f; --felt2:#1f4b3c; --cream:#f7f1e3; --ink:#1d1d1b; --gold:#e3b23c; --muted:#c9d6cf; }
+  * { box-sizing: border-box; }
+  body { margin:0; font:16px/1.4 -apple-system, system-ui, sans-serif; background:var(--felt); color:var(--cream);
+         padding: env(safe-area-inset-top) 0 env(safe-area-inset-bottom); }
+  main { max-width: 640px; margin: 0 auto; padding: 12px; }
+  h1 { margin: 8px 0; font-size: 1.8rem; }
+  button { font: inherit; border: 0; border-radius: 12px; padding: 12px 14px; background: var(--felt2); color: var(--cream); min-height: 48px; }
+  button:disabled { opacity: .4; }
+  button.primary { background: var(--gold); color: var(--ink); font-weight: 700; }
+  [hidden] { display: none !important; }
+
+  #names { padding: 0; list-style: none; }
+  #names li { display: flex; gap: 8px; margin-bottom: 8px; }
+  #names input { flex: 1; font: inherit; padding: 12px; border-radius: 10px; border: 0; }
+  .setup-actions { display: flex; gap: 8px; }
+  .setup-actions button { flex: 1; }
+
+  header { display: flex; justify-content: space-between; align-items: center; gap: 8px; }
+  #roundLabel { font-size: 1.1rem; }
+  #wild { display: block; font-size: 1.5rem; color: var(--gold); }
+
+  .grid-wrap { overflow-x: auto; margin: 10px 0; border-radius: 10px; background: var(--cream); color: var(--ink); }
+  table { border-collapse: collapse; width: 100%; }
+  th, td { border-bottom: 1px solid #ddd3bd; padding: 2px; text-align: center; }
+  thead th { padding: 8px 4px; max-width: 80px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: .9rem; }
+  tbody th { font-weight: 400; font-size: .8rem; color: #6b6556; white-space: nowrap; padding: 0 6px; }
+  tbody th b { color: var(--ink); font-size: .95rem; }
+  td input { width: 100%; min-width: 40px; font: inherit; font-size: 16px; text-align: center; border: 0; background: transparent; padding: 8px 0; }
+  td input:disabled { color: transparent; }
+  tr.current { background: #fbe6a8; }
+  tr.current input { font-weight: 700; }
+  tfoot td, tfoot th { font-weight: 700; font-size: 1.1rem; padding: 8px 2px; border: 0; }
+  tfoot .lead { color: #8a5a00; }
+  tfoot .lead::before { content: "♛ "; }
+
+  #status { min-height: 2.8em; margin: 4px 0; color: var(--muted); }
+  #status.err { color: #ffb4a8; }
+  .controls { display: grid; grid-template-columns: 1fr 2fr 1fr; gap: 8px; }
+  #mic { background: var(--gold); color: var(--ink); font-weight: 700; font-size: 1.1rem; min-height: 64px; }
+  #mic.listening { background: #e0574a; color: #fff; }
+  .hint { font-size: .85rem; color: var(--muted); }
+</style>
+</head>
+<body>
+<main>
+  <section id="setup" hidden>
+    <h1>Five Crowns</h1>
+    <p>Who's playing?</p>
+    <ol id="names"></ol>
+    <div class="setup-actions">
+      <button id="addPlayer" type="button">+ Add player</button>
+      <button id="start" type="button" class="primary">Start game</button>
+    </div>
+  </section>
+
+  <section id="game" hidden>
+    <header>
+      <div><span id="roundLabel"></span><strong id="wild"></strong></div>
+      <button id="newGame" type="button">New game</button>
+    </header>
+    <div class="grid-wrap"><table id="grid"></table></div>
+    <p id="status" role="status" aria-live="polite"></p>
+    <div class="controls">
+      <button id="undo" type="button">Undo</button>
+      <button id="mic" type="button">🎤 Tap to speak</button>
+      <button id="next" type="button">Next round</button>
+    </div>
+    <p class="hint">Say "Mom 15", "player 2 add 10", "Dad out", several at once, "next round" or "undo". Tap any score to type or fix it.</p>
+  </section>
+</main>
+
+<script>
+const ROUNDS = 11;
+const WILDS = ['Threes','Fours','Fives','Sixes','Sevens','Eights','Nines','Tens','Jacks','Queens','Kings'];
+const RANKS = ['3','4','5','6','7','8','9','10','J','Q','K'];
+const KEY = 'five-crowns-game';
+const $ = id => document.getElementById(id);
+
+let game = JSON.parse(localStorage.getItem(KEY) || 'null');
+// game = { players: [names], round: 0-10, scores: [round][player] = number|null, history: [], over: bool }
+const save = () => localStorage.setItem(KEY, JSON.stringify(game));
+
+// ---------- voice parsing ----------
+const ONES = {zero:0,oh:0,one:1,two:2,three:3,four:4,five:5,six:6,seven:7,eight:8,nine:9,ten:10,eleven:11,twelve:12,
+  thirteen:13,fourteen:14,fifteen:15,sixteen:16,seventeen:17,eighteen:18,nineteen:19};
+const TENS = {twenty:20,thirty:30,forty:40,fifty:50,sixty:60,seventy:70,eighty:80,ninety:90};
+const PLAYER_HOMOPHONES = {won:1,to:2,too:2,for:4,ate:8}; // only after "player"
+const FILLER = new Set(['add','adds','plus','gets','got','has','had','score','scored','scores','is','points','point','and','with','for','the','a','went','goes']);
+
+function num(w) {
+  if (/^\d+$/.test(w)) return parseInt(w, 10);
+  return ONES[w] ?? TENS[w] ?? null;
+}
+
+function resolvePlayer(words, players) {
+  const ref = words.find(w => w.startsWith('#'));
+  if (ref) { const i = +ref.slice(1) - 1; return i >= 0 && i < players.length ? i : null; }
+  const lower = players.map(p => p.toLowerCase());
+  const said = words.join(' ');
+  let hits = lower.flatMap((n, i) => n === said || words.includes(n.split(' ')[0]) ? [i] : []);
+  if (hits.length === 1) return hits[0];
+  // speech often mis-spells names; fall back to a unique 3-letter prefix match
+  hits = lower.flatMap((n, i) => words.some(w => w.length >= 3 && n.startsWith(w.slice(0, 3))) ? [i] : []);
+  return hits.length === 1 ? hits[0] : null;
+}
+
+// Returns { scores: [{p, n}], cmd: 'next'|'undo'|null, problems: [text] }
+function parse(text, players) {
+  let s = ' ' + text.toLowerCase().replace(/-/g, ' ').replace(/[^a-z0-9\s]/g, ' ') + ' ';
+  let cmd = null;
+  if (/\bnext round\b/.test(s)) { cmd = 'next'; s = s.replace(/\bnext round\b/g, ' '); }
+  else if (/\bundo\b/.test(s)) { cmd = 'undo'; s = s.replace(/\bundo\b/g, ' '); }
+  const t = s.split(/\s+/).filter(Boolean);
+  const scores = [], problems = [];
+  let words = [];
+  for (let i = 0; i < t.length; i++) {
+    const w = t[i];
+    if (w === 'player' && i + 1 < t.length) {
+      const pn = num(t[i + 1]) ?? PLAYER_HOMOPHONES[t[i + 1]];
+      if (pn != null) { words.push('#' + pn); i++; continue; }
+    }
+    let n = w === 'out' ? 0 : num(w);
+    if (n == null) { if (!FILLER.has(w)) words.push(w); continue; }
+    if (TENS[w] && ONES[t[i + 1]] > 0 && ONES[t[i + 1]] < 10) n += ONES[t[++i]];
+    if (!words.length) { problems.push(`${n} (whose score?)`); continue; }
+    const p = resolvePlayer(words, players);
+    if (p == null) problems.push(`"${words.join(' ').replace(/#/g, 'player ')}"`);
+    else scores.push({ p, n });
+    words = [];
+  }
+  if (words.length && !scores.length && !cmd) problems.push(`"${words.join(' ')}" (no score)`);
+  return { scores, cmd, problems };
+}
+
+// ---------- game actions ----------
+function setStatus(msg, err = false) { $('status').textContent = msg; $('status').classList.toggle('err', err); }
+
+function applyScores(scores, r = game.round) {
+  game.history.push({ type: 'scores', r, changes: scores.map(({ p }) => ({ p, prev: game.scores[r][p] })) });
+  for (const { p, n } of scores) game.scores[r][p] = n;
+  save(); refresh();
+}
+
+function nextRound() {
+  if (game.over) return setStatus('The game is over. Tap "New game" to play again.');
+  const missing = game.players.filter((_, p) => game.scores[game.round][p] == null);
+  if (missing.length && !confirm(`No score yet for ${missing.join(', ')}. Move on anyway?`)) return;
+  game.history.push({ type: 'round', prev: game.round });
+  if (game.round === ROUNDS - 1) game.over = true; else game.round++;
+  save(); refresh();
+  setStatus(game.over ? winnerText() : `Round ${game.round + 1}: ${WILDS[game.round]} are wild.`);
+}
+
+function undo() {
+  const h = game.history.pop();
+  if (!h) return setStatus('Nothing to undo.');
+  if (h.type === 'round') { game.round = h.prev; game.over = false; setStatus(`Back to round ${h.prev + 1}.`); }
+  else { for (const { p, prev } of h.changes) game.scores[h.r][p] = prev; setStatus(`Undid round ${h.r + 1} score change.`); }
+  save(); refresh();
+}
+
+const totals = () => game.players.map((_, p) => game.scores.reduce((s, row) => s + (row[p] ?? 0), 0));
+
+function winnerText() {
+  const t = totals(), low = Math.min(...t);
+  const w = game.players.filter((_, p) => t[p] === low);
+  return `Game over! ${w.join(' & ')} ${w.length > 1 ? 'tie' : 'wins'} with ${low}.`;
+}
+
+function handleSpeech(alternatives) {
+  // take the first alternative that parses cleanly, else report the top one
+  const parsed = alternatives.map(a => ({ a, r: parse(a, game.players) }));
+  const best = parsed.find(x => !x.r.problems.length && (x.r.scores.length || x.r.cmd)) || parsed[0];
+  const { scores, cmd, problems } = best.r;
+  let msg = `Heard "${best.a.trim()}". `;
+  if (scores.length) {
+    if (game.over) return setStatus(msg + 'The game is over, so I did not add those. Tap a score to change it.', true);
+    applyScores(scores);
+    msg += scores.map(({ p, n }) => `${game.players[p]} ${n}`).join(', ') + '. ';
+  }
+  if (problems.length) msg += `Didn't understand ${problems.join(', ')}.`;
+  setStatus(msg, problems.length > 0);
+  if (cmd === 'next') nextRound();
+  if (cmd === 'undo') undo();
+}
+
+// ---------- rendering ----------
+function buildGrid() {
+  const g = $('grid');
+  g.innerHTML = '';
+  const head = g.createTHead().insertRow();
+  head.appendChild(document.createElement('th'));
+  for (const name of game.players) { const th = document.createElement('th'); th.textContent = name; th.scope = 'col'; head.appendChild(th); }
+  const body = g.createTBody();
+  for (let r = 0; r < ROUNDS; r++) {
+    const row = body.insertRow();
+    const th = document.createElement('th');
+    th.scope = 'row';
+    th.innerHTML = `<b>${r + 1}</b> ${RANKS[r]}`;
+    th.title = `Round ${r + 1}, ${WILDS[r]} wild`;
+    row.appendChild(th);
+    game.players.forEach((name, p) => {
+      const input = document.createElement('input');
+      input.inputMode = 'numeric';
+      input.setAttribute('aria-label', `${name}, round ${r + 1}`);
+      input.addEventListener('change', () => {
+        const v = input.value.trim();
+        const n = v === '' ? null : parseInt(v, 10);
+        if (v !== '' && (isNaN(n) || n < 0)) { setStatus('Scores are whole numbers, 0 or more.', true); return refresh(); }
+        applyScores([{ p, n }], r);
+      });
+      row.insertCell().appendChild(input);
+    });
+  }
+  const foot = g.createTFoot().insertRow();
+  const th = document.createElement('th'); th.textContent = 'Total'; foot.appendChild(th);
+  game.players.forEach(() => foot.insertCell());
+}
+
+function refresh() {
+  $('roundLabel').textContent = game.over ? 'Final scores' : `Round ${game.round + 1} of ${ROUNDS} · ${game.round + 3} cards`;
+  $('wild').textContent = game.over ? winnerText() : `${WILDS[game.round]} wild`;
+  $('next').textContent = game.round === ROUNDS - 1 ? 'Finish game' : 'Next round';
+  $('next').disabled = game.over;
+  [...$('grid').tBodies[0].rows].forEach((row, r) => {
+    row.classList.toggle('current', !game.over && r === game.round);
+    [...row.querySelectorAll('input')].forEach((input, p) => {
+      input.disabled = !game.over && r > game.round; // future rounds locked
+      if (document.activeElement !== input) input.value = game.scores[r][p] ?? '';
+    });
+  });
+  const t = totals(), anyScore = game.scores.some(row => row.some(v => v != null)), low = Math.min(...t);
+  [...$('grid').tFoot.rows[0].cells].slice(1).forEach((cell, p) => {
+    cell.textContent = t[p];
+    cell.classList.toggle('lead', anyScore && t[p] === low);
+  });
+}
+
+// ---------- setup ----------
+let draftNames = game ? [...game.players] : ['', ''];
+
+function renderNames() {
+  const ol = $('names');
+  ol.innerHTML = '';
+  draftNames.forEach((name, i) => {
+    const li = document.createElement('li');
+    const input = document.createElement('input');
+    input.value = name; input.placeholder = `Player ${i + 1}`;
+    input.setAttribute('aria-label', `Player ${i + 1} name`);
+    input.oninput = () => draftNames[i] = input.value;
+    const rm = document.createElement('button');
+    rm.type = 'button'; rm.textContent = '✕'; rm.setAttribute('aria-label', `Remove player ${i + 1}`);
+    rm.disabled = draftNames.length <= 1;
+    rm.onclick = () => { draftNames.splice(i, 1); renderNames(); };
+    li.append(input, rm);
+    ol.appendChild(li);
+  });
+  $('addPlayer').disabled = draftNames.length >= 7;
+}
+
+function show(screen) {
+  $('setup').hidden = screen !== 'setup';
+  $('game').hidden = screen !== 'game';
+  if (screen === 'setup') renderNames();
+  else { buildGrid(); refresh(); }
+}
+
+$('addPlayer').onclick = () => { draftNames.push(''); renderNames(); $('names').lastChild.querySelector('input').focus(); };
+$('start').onclick = () => {
+  const players = draftNames.map((n, i) => n.trim() || `Player ${i + 1}`);
+  game = { players, round: 0, scores: Array.from({ length: ROUNDS }, () => players.map(() => null)), history: [], over: false };
+  save(); show('game');
+  setStatus(`Round 1: ${WILDS[0]} are wild.`);
+};
+$('newGame').onclick = () => {
+  if (!game.over && !confirm('Start a new game? This one will be cleared.')) return;
+  draftNames = [...game.players];
+  show('setup');
+};
+$('next').onclick = nextRound;
+$('undo').onclick = undo;
+
+// ---------- microphone ----------
+const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
+let rec = null;
+if (!SR) {
+  $('mic').disabled = true;
+  $('mic').textContent = 'Voice not supported here';
+} else {
+  $('mic').onclick = () => {
+    if (rec) return rec.stop();
+    rec = new SR();
+    rec.lang = 'en-US';
+    rec.interimResults = false;
+    rec.maxAlternatives = 5;
+    rec.onresult = e => handleSpeech([...e.results[0]].map(a => a.transcript));
+    rec.onerror = e => setStatus(e.error === 'not-allowed' || e.error === 'service-not-allowed'
+      ? 'Microphone is blocked. Allow it in your browser settings for this site.'
+      : e.error === 'no-speech' ? "Didn't hear anything. Tap and try again." : `Voice error: ${e.error}`, true);
+    rec.onend = () => { rec = null; $('mic').classList.remove('listening'); $('mic').textContent = '🎤 Tap to speak'; };
+    rec.start();
+    $('mic').classList.add('listening');
+    $('mic').textContent = 'Listening… tap to stop';
+  };
+}
+
+// ---------- self-check: open with ?test ----------
+if (location.search.includes('test')) {
+  const P = ['Mom', 'Dad', 'Jake', 'Player 4'];
+  const eq = (text, want) => {
+    const got = JSON.stringify(parse(text, P));
+    console.assert(got === JSON.stringify(want), text, got);
+    return got === JSON.stringify(want);
+  };
+  const ok = [
+    eq('player 1 add 5 points', { scores: [{ p: 0, n: 5 }], cmd: null, problems: [] }),
+    eq('Player two add ten points', { scores: [{ p: 1, n: 10 }], cmd: null, problems: [] }),
+    eq('player to add 10', { scores: [{ p: 1, n: 10 }], cmd: null, problems: [] }),
+    eq('Mom 15, Dad 0, Jake twenty-five', { scores: [{ p: 0, n: 15 }, { p: 1, n: 0 }, { p: 2, n: 25 }], cmd: null, problems: [] }),
+    eq('Dad went out', { scores: [{ p: 1, n: 0 }], cmd: null, problems: [] }),
+    eq('Jakey 12', { scores: [{ p: 2, n: 12 }], cmd: null, problems: [] }),
+    eq('Mom 8 next round', { scores: [{ p: 0, n: 8 }], cmd: 'next', problems: [] }),
+    eq('undo', { scores: [], cmd: 'undo', problems: [] }),
+    eq('Grandma 20', { scores: [], cmd: null, problems: ['"grandma"'] }),
+    eq('player 9 add 4', { scores: [], cmd: null, problems: ['"player 9"'] }),
+  ].every(Boolean);
+  console.log(ok ? 'SELF-CHECK PASSED' : 'SELF-CHECK FAILED');
+  document.title = ok ? 'PASS' : 'FAIL';
+}
+
+show(game ? 'game' : 'setup');
+</script>
+</body>
+</html>
