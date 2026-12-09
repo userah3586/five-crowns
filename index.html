@@ -145,41 +145,60 @@ function num(w) {
   return ONES[w] ?? TENS[w] ?? null;
 }
 
-function resolvePlayer(words, players) {
-  const ref = words.find(w => w.startsWith('#'));
+// lowercase, accents stripped ("José" -> "jose"), only letters, digits and spaces
+const clean = s => s.normalize('NFD').replace(/[̀-ͯ]/g, '').toLowerCase().replace(/[^a-z0-9\s]/g, ' ');
+
+function editDistance(a, b) {
+  const d = Array.from({ length: a.length + 1 }, (_, i) => [i]);
+  for (let j = 1; j <= b.length; j++) d[0][j] = j;
+  for (let i = 1; i <= a.length; i++) for (let j = 1; j <= b.length; j++)
+    d[i][j] = Math.min(d[i - 1][j] + 1, d[i][j - 1] + 1, d[i - 1][j - 1] + (a[i - 1] !== b[j - 1]));
+  return d[a.length][b.length];
+}
+const similarity = (a, b) => 1 - editDistance(a, b) / Math.max(a.length, b.length, 1);
+
+// Speech mis-spells and splits names ("pria", "vic ram"), so score every run of 1-3 heard words
+// against each name and take the closest, if it is close enough and clearly beats the runner-up.
+function resolvePlayer(tokens, players) {
+  const ref = tokens.find(w => w.startsWith('#'));
   if (ref) { const i = +ref.slice(1) - 1; return i >= 0 && i < players.length ? i : null; }
-  const lower = players.map(p => p.toLowerCase());
-  const said = words.join(' ');
-  let hits = lower.flatMap((n, i) => n === said || words.includes(n.split(' ')[0]) ? [i] : []);
-  if (hits.length === 1) return hits[0];
-  // speech often mis-spells names; fall back to a unique 3-letter prefix match
-  hits = lower.flatMap((n, i) => words.some(w => w.length >= 3 && n.startsWith(w.slice(0, 3))) ? [i] : []);
-  return hits.length === 1 ? hits[0] : null;
+  const words = players.map(p => clean(p).split(/\s+/).filter(Boolean));
+  const firstCount = {};
+  for (const w of words) firstCount[w[0]] = (firstCount[w[0]] || 0) + 1;
+  const forms = words.map(w => firstCount[w[0]] > 1 ? [w.join('')] : [w.join(''), w[0]]); // first name alone only if unique
+  const spans = [];
+  for (let i = 0; i < tokens.length; i++)
+    for (let k = 1; k <= 3 && i + k <= tokens.length; k++) spans.push(tokens.slice(i, i + k).join(''));
+  const ranked = forms.map((fs, i) => [Math.max(...fs.flatMap(f => spans.map(s => similarity(s, f)))), i])
+    .sort((a, b) => b[0] - a[0]);
+  const [best, i] = ranked[0], second = ranked[1]?.[0] ?? 0;
+  return best >= 0.6 && best - second >= 0.15 ? i : null;
 }
 
 // Returns { scores: [{p, n}], cmd: 'next'|'undo'|null, problems: [text] }
 function parse(text, players) {
-  let s = ' ' + text.toLowerCase().replace(/-/g, ' ').replace(/[^a-z0-9\s]/g, ' ') + ' ';
+  // "Priya5" -> "priya 5": some phones glue the number onto the name
+  let s = ' ' + clean(text.replace(/-/g, ' ')).replace(/([a-z])(\d)/g, '$1 $2').replace(/(\d)([a-z])/g, '$1 $2') + ' ';
   let cmd = null;
   if (/\bnext round\b/.test(s)) { cmd = 'next'; s = s.replace(/\bnext round\b/g, ' '); }
   else if (/\bundo\b/.test(s)) { cmd = 'undo'; s = s.replace(/\bundo\b/g, ' '); }
   const t = s.split(/\s+/).filter(Boolean);
   const scores = [], problems = [];
-  let words = [];
+  let words = [], seg = []; // words: without filler, for messages; seg: everything heard, for name matching
   for (let i = 0; i < t.length; i++) {
     const w = t[i];
     if (w === 'player' && i + 1 < t.length) {
       const pn = num(t[i + 1]) ?? PLAYER_HOMOPHONES[t[i + 1]];
-      if (pn != null) { words.push('#' + pn); i++; continue; }
+      if (pn != null) { words.push('#' + pn); seg.push('#' + pn); i++; continue; }
     }
     let n = w === 'out' ? 0 : num(w);
-    if (n == null) { if (!FILLER.has(w)) words.push(w); continue; }
+    if (n == null) { if (!FILLER.has(w)) words.push(w); seg.push(w); continue; }
     if (TENS[w] && ONES[t[i + 1]] > 0 && ONES[t[i + 1]] < 10) n += ONES[t[++i]];
-    if (!words.length) { problems.push(`${n} (whose score?)`); continue; }
-    const p = resolvePlayer(words, players);
+    if (!words.length) { problems.push(`${n} (whose score?)`); seg = []; continue; }
+    const p = resolvePlayer(seg, players);
     if (p == null) problems.push(`"${words.join(' ').replace(/#/g, 'player ')}"`);
     else scores.push({ p, n });
-    words = [];
+    words = []; seg = [];
   }
   if (words.length && !scores.length && !cmd) problems.push(`"${words.join(' ')}" (no score)`);
   return { scores, cmd, problems };
@@ -407,7 +426,17 @@ if (location.search.includes('test')) {
     eq('undo', { scores: [], cmd: 'undo', problems: [] }),
     eq('Grandma 20', { scores: [], cmd: null, problems: ['"grandma"'] }),
     eq('player 9 add 4', { scores: [], cmd: null, problems: ['"player 9"'] }),
-  ].every(Boolean);
+    eq('mum 3', { scores: [{ p: 0, n: 3 }], cmd: null, problems: [] }),
+    eq('Jake5 points', { scores: [{ p: 2, n: 5 }], cmd: null, problems: [] }),
+  ].every(Boolean) && (() => {
+    // misheard and split names, accents, a shared first name
+    const F = ['Priya', 'Vikram', 'José', 'Ana Maria', 'Ana Sofia', 'Sam', 'Pam'];
+    const p = text => parse(text, F).scores.map(s => s.p).join(',');
+    const cases = [['pria 5', '0'], ['Vic Ram add 10 points', '1'], ['Jose 4', '2'], ['José 4', '2'],
+      ['Ana Maria 7', '3'], ['ana sofia 2', '4'], ['ana 9', ''], ['tam 4', ''], ['Sam 4 Pam 6', '5,6'],
+      ['Priya 5 points and Vikram 0', '0,1']];
+    return cases.every(([text, want]) => { const got = p(text); console.assert(got === want, text, got); return got === want; });
+  })();
   console.log(ok ? 'SELF-CHECK PASSED' : 'SELF-CHECK FAILED');
   document.title = ok ? 'PASS' : 'FAIL';
 }
